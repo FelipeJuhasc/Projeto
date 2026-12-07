@@ -1,8 +1,8 @@
 const express = require('express');
 const cors = require('cors');
-const mongoose = require('mongoose');
 const path = require('path'); 
-const db = require('./banco.js'); // Your banco.js file
+const cron = require('node-cron');
+const db = require('./banco.js'); // Your PostgreSQL banco.js file
 
 const app = express();
 
@@ -14,20 +14,25 @@ app.use(cors({
 }));
 app.use(express.json()); 
 
-const cron = require('node-cron');
-
-// 1. FUNÇÃO GLOBAL QUE VARRE E ROTACIONA TODOS OS CURSOS AUTOMATICAMENTE
+// =================================================================
+// 2. AUTOMAÇÃO MENSAL (CRON)
+// =================================================================
 async function executarRotacaoAutomaticaMensal() {
     console.log(`[AUTOMAÇÃO REAL] ${new Date().toISOString()} - Iniciando rotação mensal automática de cronogramas...`);
     try {
-        const cursos = await CursoModel.find({});
+        const cursos = await db.buscarTodos('cursos');
         
         for (let curso of cursos) {
-            if (!curso.disciplinas || curso.disciplinas.length <= 1) continue;
+            // Caso o Postgres retorne string ou array JSONB
+            const disciplinas = typeof curso.disciplinas === 'string' 
+                ? JSON.parse(curso.disciplinas) 
+                : curso.disciplinas;
 
-            const posicoesFixas = curso.disciplinas.filter(d => d.fixa).map(d => d.ordem);
-            const totalDisciplinas = curso.disciplinas.length;
-            let naoFixas = curso.disciplinas.filter(d => !d.fixa);
+            if (!disciplinas || disciplinas.length <= 1) continue;
+
+            const posicoesFixas = disciplinas.filter(d => d.fixa).map(d => d.ordem);
+            const totalDisciplinas = disciplinas.length;
+            let naoFixas = disciplinas.filter(d => !d.fixa);
 
             naoFixas.forEach(d => {
                 let novaOrdem = d.ordem - 1;
@@ -48,7 +53,7 @@ async function executarRotacaoAutomaticaMensal() {
             } while (houveColisao);
 
             const todasAtualizadas = [
-                ...curso.disciplinas.filter(d => d.fixa),
+                ...disciplinas.filter(d => d.fixa),
                 ...naoFixas
             ];
 
@@ -59,8 +64,11 @@ async function executarRotacaoAutomaticaMensal() {
                 d.ordem = ordemEsperada++;
             });
 
-            curso.disciplinas = todasAtualizadas;
-            await curso.save();
+            // Salva o array atualizado na coluna JSONB 'disciplinas'
+            await db.atualizar('cursos', curso._id, { 
+                disciplinas: JSON.stringify(todasAtualizadas) 
+            });
+
             console.log(`[AUTOMAÇÃO] Curso ID ${curso._id} rotacionado com sucesso via calendário real.`);
         }
         console.log("[AUTOMAÇÃO REAL] Todos os cronogramas foram atualizados para o novo mês.");
@@ -69,35 +77,22 @@ async function executarRotacaoAutomaticaMensal() {
     }
 }
 
-// 2. AGENDADOR CRON (Padrão de tempo: Minuto Hora DiaDoMês Mês DiaDaSemana)
-// A expressão '1 0 1 * *' significa: Todo dia 1º de cada mês, às 00:01 da manhã
+// Todo dia 1º de cada mês, às 00:01 da manhã
 cron.schedule('1 0 1 * *', async () => {
     await executarRotacaoAutomaticaMensal();
 }, {
     scheduled: true,
-    timezone: "America/Sao_Paulo" // Força o fuso horário correto do Brasil
+    timezone: "America/Sao_Paulo"
 });
 
-
 // =================================================================
-// 2. SCHEMAS & MONGOOSE MODELS (No block wrapper braces!)
+// 3. LOGIN ROUTE
 // =================================================================
-const UsuarioSchema = new mongoose.Schema({
-    login: { type: String, required: true },
-    senha: { type: String, required: true },
-    permissao: { type: String, enum: ['visao', 'edicao', 'adm'], required: true }
-});
-const UsuarioModel = mongoose.model('Usuario', UsuarioSchema, 'usuario');
-
-// =================================================================
-// 3. API ENDPOINTS
-// =================================================================
-
-// --- LOGIN AUTHENTICATION ---
 app.post('/api/login', async (req, res) => {
     try {
         const { login, senha } = req.body;
-        const usuarioEncontrado = await UsuarioModel.findOne({ login: login, senha: senha });
+        const resultados = await db.buscarWhere('usuarios', { login: login, senha: senha });
+        const usuarioEncontrado = resultados[0];
 
         if (usuarioEncontrado) {
             res.json({ 
@@ -113,15 +108,23 @@ app.post('/api/login', async (req, res) => {
     }
 });
 
-// --- USUARIOS CRUD ---
+// =================================================================
+// 4. USUARIOS CRUD
+// =================================================================
 app.get('/api/usuarios', async (req, res) => {
     try {
         const termo = req.query.termo || '';
-        let condicao = {};
+        
         if (termo) {
-            condicao = { login: { $regex: termo, $options: 'i' } }; 
+            // Busca case-insensitive no PostgreSQL (substitui o $regex do Mongo)
+            const result = await db.pool.query(
+                'SELECT * FROM usuarios WHERE login ILIKE $1 ORDER BY _id ASC',
+                [`%${termo}%`]
+            );
+            return res.json(result.rows);
         }
-        const usuarios = await db.buscarWhere(UsuarioModel, condicao);
+
+        const usuarios = await db.buscarTodos('usuarios');
         res.json(usuarios);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -130,7 +133,7 @@ app.get('/api/usuarios', async (req, res) => {
 
 app.get('/api/usuarios/:id', async (req, res) => {
     try {
-        const usuario = await db.buscarPorId(UsuarioModel, req.params.id);
+        const usuario = await db.buscarPorId('usuarios', req.params.id);
         res.json(usuario);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -139,7 +142,7 @@ app.get('/api/usuarios/:id', async (req, res) => {
 
 app.post('/api/usuarios', async (req, res) => {
     try {
-        const novoId = await db.inserir(UsuarioModel, req.body);
+        const novoId = await db.inserir('usuarios', req.body);
         res.json({ _id: novoId, ...req.body });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -148,7 +151,7 @@ app.post('/api/usuarios', async (req, res) => {
 
 app.put('/api/usuarios/:id', async (req, res) => {
     try {
-        await db.atualizar(UsuarioModel, req.params.id, req.body);
+        await db.atualizar('usuarios', req.params.id, req.body);
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -157,12 +160,13 @@ app.put('/api/usuarios/:id', async (req, res) => {
 
 app.delete('/api/usuarios/:id', async (req, res) => {
     try {
-        await db.deletar(UsuarioModel, req.params.id);
+        await db.deletar('usuarios', req.params.id);
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
+
 
 // ** NOTE: Keep your Professor, Disciplina, and Curso endpoints placed right here **
 
@@ -177,31 +181,23 @@ app.get('/', (req, res) => {
     res.sendFile(path.join(__dirname, 'index.html'));
 });
 
-{
 // =================================================================
-// SCHEMA E MODELO DE PROFESSOR
-// =================================================================
-const ProfessorSchema = new mongoose.Schema({
-    nome: { type: String, required: true },
-    graduacao: { type: String, required: true },
-    ativo: { type: Boolean, default: true }, // Mapeado como Boolean para facilitar filtros
-    ra: { type: String, required: true, unique: true } // Número de registro do professor
-});
-
-// Força o Mongoose a usar a coleção singular 'professor' do seu banco 'conexao'
-const ProfessorModel = mongoose.model('Professor', ProfessorSchema, 'professor');
-
-// =================================================================
-// ROTAS DA API PARA PROFESSOR
+// ROTAS DA API PARA PROFESSOR (POSTGRESQL)
 // =================================================================
 app.get('/api/professores', async (req, res) => {
     try {
         const termo = req.query.termo || '';
-        let condicao = {};
+        
         if (termo) {
-            condicao = { nome: { $regex: termo, $options: 'i' } }; // Busca por nome (case-insensitive)
+            // Busca por nome (case-insensitive) no PostgreSQL
+            const result = await db.pool.query(
+                'SELECT * FROM professores WHERE nome ILIKE $1 ORDER BY _id ASC',
+                [`%${termo}%`]
+            );
+            return res.json(result.rows);
         }
-        const professores = await db.buscarWhere(ProfessorModel, condicao);
+
+        const professores = await db.buscarTodos('professores');
         res.json(professores);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -211,8 +207,7 @@ app.get('/api/professores', async (req, res) => {
 // NOVA ROTA: Retorna apenas os docentes aptos para novos agendamentos
 app.get('/api/professores/ativos', async (req, res) => {
     try {
-        // Filtra estritamente por documentos que possuem a propriedade ativo como verdadeira
-        const professoresAtivos = await ProfessorModel.find({ ativo: true }).lean();
+        const professoresAtivos = await db.buscarWhere('professores', { ativo: true });
         res.json(professoresAtivos);
     } catch (err) {
         console.error('Erro ao buscar professores ativos para o dropdown:', err.message);
@@ -220,10 +215,9 @@ app.get('/api/professores/ativos', async (req, res) => {
     }
 });
 
-
 app.get('/api/professores/:id', async (req, res) => {
     try {
-        const professor = await db.buscarPorId(ProfessorModel, req.params.id);
+        const professor = await db.buscarPorId('professores', req.params.id);
         res.json(professor);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -232,7 +226,7 @@ app.get('/api/professores/:id', async (req, res) => {
 
 app.post('/api/professores', async (req, res) => {
     try {
-        const novoId = await db.inserir(ProfessorModel, req.body);
+        const novoId = await db.inserir('professores', req.body);
         res.json({ _id: novoId, ...req.body });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -241,7 +235,7 @@ app.post('/api/professores', async (req, res) => {
 
 app.put('/api/professores/:id', async (req, res) => {
     try {
-        await db.atualizar(ProfessorModel, req.params.id, req.body);
+        await db.atualizar('professores', req.params.id, req.body);
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -250,79 +244,56 @@ app.put('/api/professores/:id', async (req, res) => {
 
 app.delete('/api/professores/:id', async (req, res) => {
     try {
-        await db.deletar(ProfessorModel, req.params.id);
+        await db.deletar('professores', req.params.id);
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
-}
-
-{
+{}
 
 // =================================================================
 // SCHEMA E MODELO DE DISCIPLINA
 // =================================================================
-const DisciplinaSchema = new mongoose.Schema({
-    CodDisc:  { type: String, required: true },
-    DTini:    { type: Date, required: true },
-    DTfim:    { type: Date, required: true },
-    N:        { type: Number, required: true },
-    CargH:    { type: Number, required: true },
-    Controle: { type: String, required: true },
-    Obrig:    { type: Boolean, default: true },
-    MatProf:  { type: String, required: true } // Guarda o ID/Matrícula do professor vinculado
-});
-
-const DisciplinaModel = mongoose.model('Disciplina', DisciplinaSchema, 'disciplina');
-
-
-
-// =================================================================
-// ROTAS DA API PARA DISCIPLINA
-// =================================================================
 app.get('/api/disciplinas', async (req, res) => {
     try {
         const { termo, dtIni, dtFim } = req.query;
-        let condicao = {};
+        const condicoes = [];
+        const valores = [];
 
-        // 1. Filtro por código da disciplina (texto)
+        // 1. Filtro por código da disciplina (case-insensitive)
         if (termo && termo !== '[object Object]' && termo !== 'undefined') {
-            condicao.CodDisc = { $regex: termo, $options: 'i' };
+            valores.push(`%${termo}%`);
+            condicoes.push(`"CodDisc" ILIKE $${valores.length}`);
         }
 
-        // 2. Filtro estrito de datas (ignora lixo de requisição)
-        if (dtIni && dtIni.trim() !== "" && dtIni !== "undefined" && dtIni !== "[object Object]" || 
-            dtFim && dtFim.trim() !== "" && dtFim !== "undefined" && dtFim !== "[object Object]") {
-            
-            condicao.$and = [];
-            
-            if (dtIni && dtIni.trim() !== "" && dtIni !== "undefined") {
-                const dateStart = new Date(dtIni);
-                if (!isNaN(dateStart)) {
-                    condicao.$and.push({ DTfim: { $gte: dateStart } });
-                }
+        // 2. Filtro estrito de datas
+        if (dtIni && dtIni.trim() !== "" && dtIni !== "undefined" && dtIni !== "[object Object]") {
+            const dateStart = new Date(dtIni);
+            if (!isNaN(dateStart)) {
+                valores.push(dateStart);
+                condicoes.push(`"DTfim" >= $${valores.length}`);
             }
-            if (dtFim && dtFim.trim() !== "" && dtFim !== "undefined") {
-                const dateEnd = new Date(dtFim);
-                if (!isNaN(dateEnd)) {
-                    condicao.$and.push({ DTini: { $lte: dateEnd } });
-                }
-            }
-            
-            if (condicao.$and.length === 0) delete condicao.$and;
         }
 
-        console.log("[DIAGNÓSTICO] Buscando disciplinas com a query:", JSON.stringify(condicao));
+        if (dtFim && dtFim.trim() !== "" && dtFim !== "undefined" && dtFim !== "[object Object]") {
+            const dateEnd = new Date(dtFim);
+            if (!isNaN(dateEnd)) {
+                valores.push(dateEnd);
+                condicoes.push(`"DTini" <= $${valores.length}`);
+            }
+        }
 
-        // CORREÇÃO DA PERSISTÊNCIA: Usamos o .find() nativo do Mongoose em vez do db.buscarWhere.
-        // Adicionamos o .lean() para transformar o retorno em objetos JavaScript puros de alta velocidade.
-        const dadosBrutos = await DisciplinaModel.find(condicao).lean();
-        
-        // MAPEAMENTO DE COMPATIBILIDADE: Garante que cada item devolvido possua tanto o campo _id quanto o campo id.
-        // Isso resolve o problema de a View não conseguir ler o identificador único!
-        const disciplinasFormatadas = dadosBrutos.map(d => ({
-            id: d._id.toString(), // Cria o .id estrito esperado pelo (disc.id === selecionadoId) da View
+        const whereClause = condicoes.length > 0 ? `WHERE ${condicoes.join(' AND ')}` : '';
+        const sql = `SELECT * FROM disciplinas ${whereClause} ORDER BY _id ASC`;
+
+        console.log("[DIAGNÓSTICO] Executando SQL:", sql, valores);
+
+        const result = await db.pool.query(sql, valores);
+
+        // Mapeamento de compatibilidade para a View (mantendo id e _id)
+        const disciplinasFormatadas = result.rows.map(d => ({
+            id: d._id.toString(),
             _id: d._id.toString(),
             CodDisc: d.CodDisc,
             DTini: d.DTini,
@@ -343,10 +314,9 @@ app.get('/api/disciplinas', async (req, res) => {
     }
 });
 
-
 app.get('/api/disciplinas/:id', async (req, res) => {
     try {
-        const disciplina = await db.buscarPorId(DisciplinaModel, req.params.id);
+        const disciplina = await db.buscarPorId('disciplinas', req.params.id);
         res.json(disciplina);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -355,9 +325,18 @@ app.get('/api/disciplinas/:id', async (req, res) => {
 
 app.post('/api/disciplinas', async (req, res) => {
     try {
-        // Inserção através do seu utilitário de persistência do banco.js
-        const novoId = await db.inserir(DisciplinaModel, req.body);
-        res.json({ _id: novoId, ...req.body });
+        // Como as colunas têm letras maiúsculas, usamos aspas duplas no INSERT
+        const { CodDisc, DTini, DTfim, N, CargH, Controle, Obrig, MatProf } = req.body;
+        const sql = `
+            INSERT INTO disciplinas ("CodDisc", "DTini", "DTfim", "N", "CargH", "Controle", "Obrig", "MatProf")
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            RETURNING _id
+        `;
+        const valores = [CodDisc, DTini, DTfim, N, CargH, Controle, Obrig ?? true, MatProf];
+        const result = await db.pool.query(sql, valores);
+        const novoId = result.rows[0]._id;
+
+        res.json({ _id: novoId, id: novoId.toString(), ...req.body });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -365,7 +344,18 @@ app.post('/api/disciplinas', async (req, res) => {
 
 app.put('/api/disciplinas/:id', async (req, res) => {
     try {
-        await db.atualizar(DisciplinaModel, req.params.id, req.body);
+        const colunas = Object.keys(req.body);
+        if (colunas.length === 0) return res.json({ success: true });
+
+        const valores = Object.values(req.body);
+        // Envolve o nome das colunas em aspas duplas para preservar maiúsculas/minúsculas
+        const setClause = colunas
+            .map((col, index) => `"${col}" = $${index + 1}`)
+            .join(', ');
+
+        const sql = `UPDATE disciplinas SET ${setClause} WHERE _id = $${colunas.length + 1}`;
+        await db.pool.query(sql, [...valores, req.params.id]);
+
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -374,7 +364,7 @@ app.put('/api/disciplinas/:id', async (req, res) => {
 
 app.delete('/api/disciplinas/:id', async (req, res) => {
     try {
-        await db.deletar(DisciplinaModel, req.params.id);
+        await db.deletar('disciplinas', req.params.id);
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -382,89 +372,107 @@ app.delete('/api/disciplinas/:id', async (req, res) => {
 });
 
 
+
     // =================================================================
 // SCHEMA E MODELO DE CURSO
 // =================================================================
-const CursoSchema = new mongoose.Schema({
-    CursoInst:   { type: String, required: true },
-    DTiniIncs:   { type: Date, required: true },
-    DTfimInsc:   { type: Date, required: true },
-    CargaH:      { type: Number, required: true },
-    CargaHTCC:   { type: Number, required: true },
-    Codiesde:    { type: String, required: true },
-    Gradeiesde:  { type: String, required: true },
-    IniImediato: { type: Boolean, default: false },
-    IniMat:      { type: Date, required: true },
-    FimMat:      { type: Date, required: true },
-    Matcoord:    { type: String, required: true },
-    PasSeg:      { type: Boolean, default: false },
-    disciplinas: [{
-        disciplinaId: { type: mongoose.Schema.Types.ObjectId, ref: 'Disciplina' },
-        ordem:        { type: Number, required: true, default: 1 },
-        fixa:         { type: Boolean, required: true, default: false }
-    }]
-});
-const CursoModel = mongoose.model('Curso', CursoSchema, 'curso');
+// =================================================================
+// HELPER: Simula o .populate('disciplinas.disciplinaId') do Mongoose
+// =================================================================
+async function popularDisciplinasDoCurso(curso) {
+    const lista = typeof curso.disciplinas === 'string'
+        ? JSON.parse(curso.disciplinas)
+        : (curso.disciplinas || []);
+
+    if (lista.length === 0) return [];
+
+    // Extrai os IDs numéricos das disciplinas vinculadas
+    const ids = lista
+        .map(item => Number(item.disciplinaId?._id || item.disciplinaId))
+        .filter(id => !isNaN(id) && id > 0);
+
+    if (ids.length === 0) return lista;
+
+    const result = await db.pool.query(
+        'SELECT * FROM disciplinas WHERE _id = ANY($1::int[])',
+        [ids]
+    );
+
+    const mapaDisciplinas = {};
+    result.rows.forEach(d => {
+        mapaDisciplinas[d._id] = {
+            ...d,
+            id: d._id.toString()
+        };
+    });
+
+    return lista.map(item => {
+        const rawId = Number(item.disciplinaId?._id || item.disciplinaId);
+        return {
+            ...item,
+            disciplinaId: mapaDisciplinas[rawId] || item.disciplinaId
+        };
+    });
+}
 
 // =================================================================
-// ROTAS DA API PARA CURSO
+// ROTAS DA API PARA CURSO (POSTGRESQL)
 // =================================================================
 app.get('/api/cursos', async (req, res) => {
     try {
         const { termo, dtIni, dtFim } = req.query;
-        let condicao = {};
+        const condicoes = [];
+        const valores = [];
 
         // 1. Filtro textual por instituição ou nome do curso
         if (termo && termo !== '[object Object]' && termo !== 'undefined') {
-            condicao.CursoInst = { $regex: termo, $options: 'i' };
+            valores.push(`%${termo}%`);
+            condicoes.push(`"CursoInst" ILIKE $${valores.length}`);
         }
 
         // 2. Filtro lógico para cruzamento de período de calendário real
-        if ((dtIni && dtIni.trim() !== "" && dtIni !== "undefined") || 
-            (dtFim && dtFim.trim() !== "" && dtFim !== "undefined")) {
-            
-            condicao.$and = [];
-            
-            if (dtIni && dtIni.trim() !== "" && dtIni !== "undefined") {
-                const dateStart = new Date(dtIni);
-                if (!isNaN(dateStart)) {
-                    // O curso deve terminar as matrículas depois ou na data inicial escolhida
-                    condicao.$and.push({ FimMat: { $gte: dateStart } });
-                }
+        if (dtIni && dtIni.trim() !== "" && dtIni !== "undefined") {
+            const dateStart = new Date(dtIni);
+            if (!isNaN(dateStart)) {
+                valores.push(dateStart);
+                condicoes.push(`"FimMat" >= $${valores.length}`);
             }
-            if (dtFim && dtFim.trim() !== "" && dtFim !== "undefined") {
-                const dateEnd = new Date(dtFim);
-                if (!isNaN(dateEnd)) {
-                    // O curso deve iniciar as matrículas antes ou na data final escolhida
-                    condicao.$and.push({ IniMat: { $lte: dateEnd } });
-                }
+        }
+        if (dtFim && dtFim.trim() !== "" && dtFim !== "undefined") {
+            const dateEnd = new Date(dtFim);
+            if (!isNaN(dateEnd)) {
+                valores.push(dateEnd);
+                condicoes.push(`"IniMat" <= $${valores.length}`);
             }
-            
-            if (condicao.$and.length === 0) delete condicao.$and;
         }
 
-        console.log("[DIAGNÓSTICO CURSOS] Buscando no Mongo com a query:", JSON.stringify(condicao));
+        const whereClause = condicoes.length > 0 ? `WHERE ${condicoes.join(' AND ')}` : '';
+        const sql = `SELECT * FROM cursos ${whereClause} ORDER BY _id ASC`;
 
-        // Busca nativa utilizando populate nas disciplinas vinculadas ao cronograma
-        const cursos = await CursoModel.find(condicao).populate('disciplinas.disciplinaId').lean();
-        
-        // Mapeia garantindo o mapeamento de id/_id para a View ler sem quebras
-        const cursosFormatados = cursos.map(c => ({
-            id: c._id.toString(),
-            _id: c._id.toString(),
-            CursoInst: c.CursoInst,
-            DTiniIncs: c.DTiniIncs,
-            DTfimInsc: c.DTfimInsc,
-            CargaH: c.CargaH,
-            CargaHTCC: c.CargaHTCC,
-            Codiesde: c.Codiesde,
-            Gradeiesde: c.Gradeiesde,
-            IniImediato: c.IniImediato,
-            IniMat: c.IniMat,
-            FimMat: c.FimMat,
-            Matcoord: c.Matcoord,
-            PasSeg: c.PasSeg,
-            disciplinas: c.disciplinas
+        console.log("[DIAGNÓSTICO CURSOS] Executando SQL:", sql, valores);
+
+        const result = await db.pool.query(sql, valores);
+
+        // Popula as disciplinas de cada curso
+        const cursosFormatados = await Promise.all(result.rows.map(async (c) => {
+            const disciplinasPopuladas = await popularDisciplinasDoCurso(c);
+            return {
+                id: c._id.toString(),
+                _id: c._id.toString(),
+                CursoInst: c.CursoInst,
+                DTiniIncs: c.DTiniIncs,
+                DTfimInsc: c.DTfimInsc,
+                CargaH: c.CargaH,
+                CargaHTCC: c.CargaHTCC,
+                Codiesde: c.Codiesde,
+                Gradeiesde: c.Gradeiesde,
+                IniImediato: c.IniImediato,
+                IniMat: c.IniMat,
+                FimMat: c.FimMat,
+                Matcoord: c.Matcoord,
+                PasSeg: c.PasSeg,
+                disciplinas: disciplinasPopuladas
+            };
         }));
 
         res.json(cursosFormatados);
@@ -476,8 +484,11 @@ app.get('/api/cursos', async (req, res) => {
 
 app.get('/api/cursos/:id', async (req, res) => {
     try {
-        // Modificado para caminhar por dentro do novo array de objetos do Mongoose
-        const curso = await CursoModel.findById(req.params.id).populate('disciplinas.disciplinaId');
+        const curso = await db.buscarPorId('cursos', req.params.id);
+        if (!curso) return res.status(404).json({ error: 'Curso não encontrado.' });
+
+        curso.id = curso._id.toString();
+        curso.disciplinas = await popularDisciplinasDoCurso(curso);
         res.json(curso);
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -487,38 +498,39 @@ app.get('/api/cursos/:id', async (req, res) => {
 app.post('/api/cursos/:cursoId/rotacionar-cronograma', async (req, res) => {
     try {
         const { cursoId } = req.params;
-        const curso = await CursoModel.findById(cursoId);
+        const curso = await db.buscarPorId('cursos', cursoId);
         if (!curso) return res.status(404).json({ success: false, message: 'Curso não encontrado.' });
 
-        if (!curso.disciplinas || curso.disciplinas.length <= 1) {
+        let disciplinas = typeof curso.disciplinas === 'string'
+            ? JSON.parse(curso.disciplinas)
+            : (curso.disciplinas || []);
+
+        if (disciplinas.length <= 1) {
+            curso.disciplinas = await popularDisciplinasDoCurso(curso);
             return res.json({ success: true, message: 'Quantidade insuficiente de disciplinas para rotacionar.', curso });
         }
 
         // 1. Mapeia e separa as posições que estão ocupadas por disciplinas FIXAS
-        const posicoesFixas = curso.disciplinas.filter(d => d.fixa).map(d => d.ordem);
-        const totalDisciplinas = curso.disciplinas.length;
+        const posicoesFixas = disciplinas.filter(d => d.fixa).map(d => d.ordem);
+        const totalDisciplinas = disciplinas.length;
 
         // 2. Cria uma lista das disciplinas que PODEM rodar (não-fixas)
-        let naoFixas = curso.disciplinas.filter(d => !d.fixa);
+        let naoFixas = disciplinas.filter(d => !d.fixa);
 
         // 3. Aplica a rotação lógica descendo 1 posição e jogando o 1 para o final
         naoFixas.forEach(d => {
             let novaOrdem = d.ordem - 1;
-
-            // Se chegou a 1 ou menos na contagem, vira o último na ordem (fim da fila)
             if (novaOrdem < 1) {
                 novaOrdem = totalDisciplinas;
             }
-
             d.ordem = novaOrdem;
         });
 
-        // 4. Resolve colisões com posições fixas (ajusta recursivamente se bater com um fixo)
+        // 4. Resolve colisões com posições fixas
         let houveColisao;
         do {
             houveColisao = false;
             naoFixas.forEach(d => {
-                // Se colidir com a posição de um fixo, desce mais 1 posição (pula a contagem)
                 if (posicoesFixas.includes(d.ordem)) {
                     d.ordem = d.ordem - 1;
                     if (d.ordem < 1) d.ordem = totalDisciplinas;
@@ -529,24 +541,29 @@ app.post('/api/cursos/:cursoId/rotacionar-cronograma', async (req, res) => {
 
         // 5. Junta novamente o array atualizado de fixas e não-fixas
         const todasAtualizadas = [
-            ...curso.disciplinas.filter(d => d.fixa),
+            ...disciplinas.filter(d => d.fixa),
             ...naoFixas
         ];
 
         // Ordena para garantir integridade numérica de 1 até o total
         todasAtualizadas.sort((a, b) => a.ordem - b.ordem);
         
-        // Corrige duplicidades raras forçando a sequência linear nas não-fixas se necessário
         let ordemEsperada = 1;
         todasAtualizadas.forEach(d => {
+            // Garante que salva apenas o ID numérico da disciplina no JSONB
+            d.disciplinaId = Number(d.disciplinaId?._id || d.disciplinaId);
             d.ordem = ordemEsperada++;
         });
 
-        // Salva as novas ordens de rotação no MongoDB Atlas
-        curso.disciplinas = todasAtualizadas;
-        await curso.save();
+        // Salva as novas ordens de rotação no PostgreSQL
+        await db.atualizar('cursos', cursoId, {
+            disciplinas: JSON.stringify(todasAtualizadas)
+        });
 
-        const cursoFinal = await CursoModel.findById(cursoId).populate('disciplinas.disciplinaId');
+        const cursoFinal = await db.buscarPorId('cursos', cursoId);
+        cursoFinal.id = cursoFinal._id.toString();
+        cursoFinal.disciplinas = await popularDisciplinasDoCurso(cursoFinal);
+
         res.json({ success: true, curso: cursoFinal });
 
     } catch (err) {
@@ -557,57 +574,92 @@ app.post('/api/cursos/:cursoId/rotacionar-cronograma', async (req, res) => {
 
 
 
+
 // 1. ROTA DE VÍNCULO ATUALIZADA (Calcula a ordem automaticamente)
+// 1. VINCULAR DISCIPLINA AO CRONOGRAMA DO CURSO
 app.post('/api/cursos/:cursoId/vincular-disciplina', async (req, res) => {
     try {
         const { cursoId } = req.params;
         const { disciplinaId } = req.body;
+        const discIdNum = Number(disciplinaId);
 
-        const cursoExistente = await CursoModel.findById(cursoId);
-        if (!cursoExistente) return res.status(404).json({ success: false, message: 'Curso não encontrado.' });
+        const cursoExistente = await db.buscarPorId('cursos', cursoId);
+        if (!cursoExistente) {
+            return res.status(404).json({ success: false, message: 'Curso não encontrado.' });
+        }
 
-        if (!cursoExistente.disciplinas) cursoExistente.disciplinas = [];
+        let disciplinas = typeof cursoExistente.disciplinas === 'string'
+            ? JSON.parse(cursoExistente.disciplinas)
+            : (cursoExistente.disciplinas || []);
 
         // Verifica se a disciplina já está no cronograma deste curso
-        const jaExiste = cursoExistente.disciplinas.some(d => d.disciplinaId && d.disciplinaId.toString() === disciplinaId);
-        if (jaExiste) return res.json({ success: true, message: 'Disciplina já agendada.' });
+        const jaExiste = disciplinas.some(d => Number(d.disciplinaId?._id || d.disciplinaId) === discIdNum);
+        if (jaExiste) {
+            return res.json({ success: true, message: 'Disciplina já agendada.' });
+        }
 
         // Calcula o próximo número da ordem (maior ordem atual + 1)
-        const maiorOrdem = cursoExistente.disciplinas.reduce((max, d) => d.ordem > max ? d.ordem : max, 0);
+        const maiorOrdem = disciplinas.reduce((max, d) => d.ordem > max ? d.ordem : max, 0);
         const proximaOrdem = maiorOrdem + 1;
 
-        // Insere a nova estrutura com ordem e flag padrão (false/não fixa)
-        cursoExistente.disciplinas.push({
-            disciplinaId: new mongoose.Types.ObjectId(disciplinaId),
+        // Insere a nova estrutura com ID numérico, ordem e flag padrão (false/não fixa)
+        disciplinas.push({
+            disciplinaId: discIdNum,
             ordem: proximaOrdem,
             fixa: false
         });
 
-        await cursoExistente.save();
-        const cursoAtualizado = await CursoModel.findById(cursoId).populate('disciplinas.disciplinaId');
+        await db.atualizar('cursos', cursoId, {
+            disciplinas: JSON.stringify(disciplinas)
+        });
+
+        const cursoAtualizado = await db.buscarPorId('cursos', cursoId);
+        cursoAtualizado.id = cursoAtualizado._id.toString();
+        cursoAtualizado.disciplinas = await popularDisciplinasDoCurso(cursoAtualizado);
+
         res.json({ success: true, curso: cursoAtualizado });
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
     }
 });
 
-// 2. NOVA ROTA: PERMITE EDITAR A ORDEM (ROTAÇÃO) E A FLAG FIXA DE UMA DISCIPLINA NO CRONOGRAMA
+// 2. EDITAR A ORDEM (ROTAÇÃO) E A FLAG FIXA DE UMA DISCIPLINA NO CRONOGRAMA
 app.put('/api/cursos/:cursoId/disciplinas/:disciplinaId/propriedades', async (req, res) => {
     try {
-        const { cursoId, WoodId, disciplinaId } = req.params;
-        const { ordem, fixa } = req.body; // Recebe os novos valores editados na tela
+        const { cursoId, disciplinaId } = req.params;
+        const { ordem, fixa } = req.body;
+        const discIdNum = Number(disciplinaId);
 
-        // Atualiza os campos específicos do objeto interno do array utilizando os filtros do Mongoose
-        const cursoAtualizado = await CursoModel.findOneAndUpdate(
-            { _id: cursoId, "disciplinas.disciplinaId": disciplinaId },
-            { 
-                $set: { 
-                    "disciplinas.$.ordem": Number(ordem),
-                    "disciplinas.$.fixa": Boolean(fixa)
-                } 
-            },
-            { new: true }
-        ).populate('disciplinas.disciplinaId');
+        const cursoExistente = await db.buscarPorId('cursos', cursoId);
+        if (!cursoExistente) {
+            return res.status(404).json({ success: false, message: 'Curso não encontrado.' });
+        }
+
+        let disciplinas = typeof cursoExistente.disciplinas === 'string'
+            ? JSON.parse(cursoExistente.disciplinas)
+            : (cursoExistente.disciplinas || []);
+
+        // Atualiza os campos específicos do objeto interno do array
+        disciplinas = disciplinas.map(d => {
+            const currentId = Number(d.disciplinaId?._id || d.disciplinaId);
+            if (currentId === discIdNum) {
+                return {
+                    ...d,
+                    disciplinaId: currentId,
+                    ordem: Number(ordem),
+                    fixa: Boolean(fixa)
+                };
+            }
+            return d;
+        });
+
+        await db.atualizar('cursos', cursoId, {
+            disciplinas: JSON.stringify(disciplinas)
+        });
+
+        const cursoAtualizado = await db.buscarPorId('cursos', cursoId);
+        cursoAtualizado.id = cursoAtualizado._id.toString();
+        cursoAtualizado.disciplinas = await popularDisciplinasDoCurso(cursoAtualizado);
 
         res.json({ success: true, curso: cursoAtualizado });
     } catch (err) {
@@ -615,27 +667,35 @@ app.put('/api/cursos/:cursoId/disciplinas/:disciplinaId/propriedades', async (re
     }
 });
 
-// 3. ROTA DE DESVINCULAR ATUALIZADA (Remove o subobjeto do array corretamente)
+// 3. DESVINCULAR DISCIPLINA DO CRONOGRAMA
 app.post('/api/cursos/:cursoId/desvincular-disciplina', async (req, res) => {
     try {
         const { cursoId } = req.params;
         const { disciplinaId } = req.body;
+        const discIdNum = Number(disciplinaId);
 
-        // Remove o item se ele for um ID puro (modelo antigo) OU se estiver dentro da propriedade disciplinaId (modelo novo)
-        const cursoAtualizado = await CursoModel.findByIdAndUpdate(
-            cursoId,
-            { 
-                $pull: { 
-                    disciplinas: {
-                        $or: [
-                            { $eq: disciplinaId },
-                            { disciplinaId: disciplinaId }
-                        ]
-                    }
-                } 
-            },
-            { new: true }
-        ).populate('disciplinas.disciplinaId');
+        const cursoExistente = await db.buscarPorId('cursos', cursoId);
+        if (!cursoExistente) {
+            return res.status(404).json({ success: false, message: 'Curso não encontrado.' });
+        }
+
+        let disciplinas = typeof cursoExistente.disciplinas === 'string'
+            ? JSON.parse(cursoExistente.disciplinas)
+            : (cursoExistente.disciplinas || []);
+
+        // Filtra removendo a disciplina correspondente
+        disciplinas = disciplinas.filter(d => {
+            const currentId = Number(d.disciplinaId?._id || d.disciplinaId || d);
+            return currentId !== discIdNum;
+        });
+
+        await db.atualizar('cursos', cursoId, {
+            disciplinas: JSON.stringify(disciplinas)
+        });
+
+        const cursoAtualizado = await db.buscarPorId('cursos', cursoId);
+        cursoAtualizado.id = cursoAtualizado._id.toString();
+        cursoAtualizado.disciplinas = await popularDisciplinasDoCurso(cursoAtualizado);
 
         res.json({ success: true, curso: cursoAtualizado });
     } catch (err) {
@@ -643,13 +703,26 @@ app.post('/api/cursos/:cursoId/desvincular-disciplina', async (req, res) => {
     }
 });
 
-
-
-
+// 4. CRUD PRINCIPAL DE CURSOS (Com aspas duplas para colunas PascalCase/camelCase)
 app.post('/api/cursos', async (req, res) => {
     try {
-        const novoId = await db.inserir(CursoModel, req.body);
-        res.json({ _id: novoId, ...req.body });
+        const dados = { ...req.body };
+        if (dados.disciplinas && typeof dados.disciplinas !== 'string') {
+            dados.disciplinas = JSON.stringify(dados.disciplinas);
+        } else if (!dados.disciplinas) {
+            dados.disciplinas = '[]';
+        }
+
+        const colunas = Object.keys(dados);
+        const valores = Object.values(dados);
+        const colsSql = colunas.map(col => `"${col}"`).join(', ');
+        const placeholders = colunas.map((_, idx) => `$${idx + 1}`).join(', ');
+
+        const sql = `INSERT INTO cursos (${colsSql}) VALUES (${placeholders}) RETURNING _id`;
+        const result = await db.pool.query(sql, valores);
+        const novoId = result.rows[0]._id;
+
+        res.json({ _id: novoId, id: novoId.toString(), ...req.body });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
@@ -657,7 +730,26 @@ app.post('/api/cursos', async (req, res) => {
 
 app.put('/api/cursos/:id', async (req, res) => {
     try {
-        await db.atualizar(CursoModel, req.params.id, req.body);
+        const dados = { ...req.body };
+        // Evita tentar sobrescrever a chave primária
+        delete dados._id;
+        delete dados.id;
+
+        if (dados.disciplinas && typeof dados.disciplinas !== 'string') {
+            dados.disciplinas = JSON.stringify(dados.disciplinas);
+        }
+
+        const colunas = Object.keys(dados);
+        if (colunas.length === 0) return res.json({ success: true });
+
+        const valores = Object.values(dados);
+        const setClause = colunas
+            .map((col, idx) => `"${col}" = $${idx + 1}`)
+            .join(', ');
+
+        const sql = `UPDATE cursos SET ${setClause} WHERE _id = $${colunas.length + 1}`;
+        await db.pool.query(sql, [...valores, req.params.id]);
+
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -666,14 +758,12 @@ app.put('/api/cursos/:id', async (req, res) => {
 
 app.delete('/api/cursos/:id', async (req, res) => {
     try {
-        await db.deletar(CursoModel, req.params.id);
+        await db.deletar('cursos', req.params.id);
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
-
-}
 
 // =================================================================
 // 5. SERVER RUNTIME ENGINE INITIALIZATION
